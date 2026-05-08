@@ -19,6 +19,7 @@ try:
         ContextTypes, MessageHandler, filters,
     )
     from labwatcher import LabWatcher
+    from dbhandler import DbHandler
     _DEPS_OK = True
 except ImportError:
     _DEPS_OK = False
@@ -126,6 +127,7 @@ async def cmd_set(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     context.job_queue.run_repeating(
         _send_temps, interval=interval, chat_id=chat_id, name=str(chat_id)
     )
+    context.bot_data["db"].upsertJob(str(chat_id), int(interval))
     msg = f"Updates every {interval:.0f}s started."
     if removed:
         msg += " Previous timer replaced."
@@ -134,6 +136,7 @@ async def cmd_set(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
 
 async def cmd_unset(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     removed = _remove_job(str(update.message.chat_id), context)
+    context.bot_data["db"].deleteJob(str(update.message.chat_id))
     await update.message.reply_text(
         "Timer cancelled." if removed else "No active timer."
     )
@@ -183,6 +186,13 @@ async def post_init(application: "Application"):
         ("unset",  "Stop periodic updates"),
         ("trend",  "Temperature trend chart: /trend 3h  /trend 2d  /trend 30m"),
     ])
+    db = application.bot_data.get("db")
+    if db and application.job_queue:
+        for chat_id_str, interval in db.getAllJobs():
+            application.job_queue.run_repeating(
+                _send_temps, interval=interval, chat_id=int(chat_id_str), name=chat_id_str
+            )
+            logging.info("Restored periodic job for chat_id=%s interval=%ds", chat_id_str, interval)
 
 
 # ---------- configure / purge ----------
@@ -351,6 +361,8 @@ if __name__ == "__main__":
     watcher = LabWatcher()
     watcher.start(POLL_INTERVAL_SECONDS)
 
+    db = DbHandler()
+
     app = (
         ApplicationBuilder()
         .token(token)
@@ -358,6 +370,7 @@ if __name__ == "__main__":
         .build()
     )
     app.bot_data["watcher"] = watcher
+    app.bot_data["db"] = db
 
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("temp", cmd_temp))
