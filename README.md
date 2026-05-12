@@ -184,6 +184,8 @@ This stops and disables the service, removes the service file and config, and op
 | `/set <seconds>` | Start periodic temperature updates (e.g. `/set 60`) |
 | `/unset` | Stop periodic updates |
 | `/trend <period>` | Temperature trend chart (e.g. `/trend 3h`, `/trend 2d`, `/trend 30m`) |
+
+If a sensor is disconnected or fails to read, the bot reports `read error` for that sensor rather than showing stale data. If no sensors are detected at all, the bot reports `No sensors detected.`
 | `/join <code>` | Join the bot using an invite or bootstrap code |
 
 ### Owner only
