@@ -127,10 +127,15 @@ def _remove_job(name: str, context: "ContextTypes.DEFAULT_TYPE") -> bool:
     return bool(jobs)
 
 
-def _format_temps(readings: list[tuple[str, float]]) -> str:
+def _format_temps(readings: list[tuple[str, float | None]]) -> str:
     if not readings:
-        return "No sensor data available."
-    lines = [f"{sid}: {temp:.3f} °C" for sid, temp in readings]
+        return "No sensors detected."
+    lines = []
+    for sid, temp in readings:
+        if temp is None:
+            lines.append(f"{sid}: read error")
+        else:
+            lines.append(f"{sid}: {temp:.3f} °C")
     return "\n".join(lines)
 
 

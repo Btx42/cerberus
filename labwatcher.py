@@ -31,7 +31,7 @@ class LabWatcher:
         self._running = False
         self._interval = 30
         self._db = DbHandler()
-        self._last_temps: list[tuple[str, float]] = []
+        self._last_temps: list[tuple[str, float | None]] = []
 
     def _read_sensor(self, sensor_id: str) -> float | None:
         path = W1_BASE / sensor_id / "temperature"
@@ -43,14 +43,14 @@ class LabWatcher:
 
     def _update(self):
         sensors = discover_sensors()
-        readings = []
-        for sid in sensors:
-            val = self._read_sensor(sid)
-            if val is not None:
-                readings.append((sid, val))
-        if readings:
-            self._db.addTemperatureValues([v for _, v in readings])
-            self._last_temps = readings
+        if not sensors:
+            self._last_temps = []
+            return
+        readings = [(sid, self._read_sensor(sid)) for sid in sensors]
+        valid = [(sid, val) for sid, val in readings if val is not None]
+        if valid:
+            self._db.addTemperatureValues([v for _, v in valid])
+        self._last_temps = readings
 
     def _loop(self):
         while self._running:
@@ -66,18 +66,16 @@ class LabWatcher:
     def terminate(self):
         self._running = False
 
-    def get_temperatures(self) -> list[tuple[str, float]]:
-        """Returns cached (sensor_id, temperature_celsius) pairs from last poll."""
+    def get_temperatures(self) -> list[tuple[str, float | None]]:
+        """Returns cached (sensor_id, temperature_celsius) pairs from last poll. None means read error."""
         return list(self._last_temps)
 
-    def read_now(self) -> list[tuple[str, float]]:
-        """Discover sensors and read them immediately."""
-        result = []
-        for sid in discover_sensors():
-            val = self._read_sensor(sid)
-            if val is not None:
-                result.append((sid, val))
-        return result
+    def read_now(self) -> list[tuple[str, float | None]]:
+        """Discover sensors and read them immediately. None means read error."""
+        sensors = discover_sensors()
+        if not sensors:
+            return []
+        return [(sid, self._read_sensor(sid)) for sid in sensors]
 
     def generate_trend(self, image_path: str, start: datetime, end: datetime):
         data = self._db.getAllTemperatureValues(int(start.timestamp()), int(end.timestamp()))
