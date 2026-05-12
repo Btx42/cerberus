@@ -3,7 +3,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger, Column, DateTime, Float, Integer, MetaData,
-    String, Table, create_engine, delete, insert, select, update,
+    String, Table, create_engine, delete, insert, select, text, update,
 )
 from sqlalchemy.orm import Session
 
@@ -26,6 +26,7 @@ class DbHandler:
             "users", self.meta,
             Column("chatId", String, primary_key=True),
             Column("name", String, nullable=False),
+            Column("role", String, nullable=False, server_default="user"),
         )
 
         self.jobs = Table(
@@ -34,7 +35,24 @@ class DbHandler:
             Column("interval", BigInteger, nullable=False),
         )
 
+        self.invite_codes = Table(
+            "invite_codes", self.meta,
+            Column("code", String, primary_key=True),
+            Column("created_by", String, nullable=False),
+            Column("used", Integer, nullable=False, server_default="0"),
+        )
+
         self.meta.create_all(self.engine)
+        self._migrate()
+
+    def _migrate(self):
+        with self.engine.connect() as conn:
+            cols = [r[1] for r in conn.execute(text("PRAGMA table_info(users)")).fetchall()]
+            if "role" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"))
+                conn.commit()
+
+    # ---------- temperature ----------
 
     def addTemperatureValues(self, values: list[float]):
         now = datetime.now()
@@ -66,6 +84,8 @@ class DbHandler:
                 result[row.id][1].append(row.temperature)
         return result
 
+    # ---------- jobs ----------
+
     def upsertJob(self, chatId: str, intervalSeconds: int) -> bool:
         with Session(self.engine) as session:
             existing = session.execute(
@@ -92,3 +112,56 @@ class DbHandler:
         with Session(self.engine) as session:
             session.execute(delete(self.jobs).where(self.jobs.c.chatId == chatId))
             session.commit()
+
+    # ---------- users ----------
+
+    def addUser(self, chatId: str, name: str, role: str = "user"):
+        with Session(self.engine) as session:
+            session.execute(insert(self.users).values(chatId=chatId, name=name, role=role))
+            session.commit()
+
+    def getUser(self, chatId: str):
+        with Session(self.engine) as session:
+            return session.execute(
+                select(self.users).where(self.users.c.chatId == chatId)
+            ).first()
+
+    def getAllUsers(self):
+        with Session(self.engine) as session:
+            return session.execute(select(self.users)).all()
+
+    def removeUser(self, chatId: str):
+        with Session(self.engine) as session:
+            session.execute(delete(self.users).where(self.users.c.chatId == chatId))
+            session.commit()
+
+    def isOwner(self, chatId: str) -> bool:
+        user = self.getUser(chatId)
+        return user is not None and user.role == "owner"
+
+    # ---------- invite codes ----------
+
+    def addInviteCode(self, code: str, created_by: str):
+        with Session(self.engine) as session:
+            session.execute(insert(self.invite_codes).values(
+                code=code, created_by=created_by, used=0
+            ))
+            session.commit()
+
+    def consumeInviteCode(self, code: str) -> bool:
+        with Session(self.engine) as session:
+            row = session.execute(
+                select(self.invite_codes).where(
+                    (self.invite_codes.c.code == code) &
+                    (self.invite_codes.c.used == 0)
+                )
+            ).first()
+            if row is None:
+                return False
+            session.execute(
+                update(self.invite_codes)
+                .where(self.invite_codes.c.code == code)
+                .values(used=1)
+            )
+            session.commit()
+            return True

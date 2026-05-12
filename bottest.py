@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
+import functools
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-# Telegram and labwatcher are only available after the venv is set up.
-# Wrap the imports so the file can still load on a bare system python
-# (needed to run --configure from scratch).
+
 try:
     from telegram import Update
     from telegram.ext import (
@@ -71,6 +71,45 @@ async def _validate_token_api(token: str) -> bool:
         return False
 
 
+# ---------- bootstrap code helpers ----------
+
+def _load_bootstrap_code() -> str:
+    if CONFIG_FILE.exists():
+        for line in CONFIG_FILE.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("BOOTSTRAP_CODE=") and not line.startswith("#"):
+                return line[len("BOOTSTRAP_CODE="):]
+    return ""
+
+
+def _clear_bootstrap_code():
+    if not CONFIG_FILE.exists():
+        return
+    lines = CONFIG_FILE.read_text().splitlines()
+    new_lines = [l for l in lines if not l.strip().startswith("BOOTSTRAP_CODE=")]
+    CONFIG_FILE.write_text("\n".join(new_lines) + "\n")
+
+
+# ---------- auth decorators ----------
+
+def require_auth(fn):
+    @functools.wraps(fn)
+    async def wrapper(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+        if not context.bot_data["db"].getUser(str(update.effective_user.id)):
+            return
+        return await fn(update, context)
+    return wrapper
+
+
+def require_owner(fn):
+    @functools.wraps(fn)
+    async def wrapper(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+        if not context.bot_data["db"].isOwner(str(update.effective_user.id)):
+            return
+        return await fn(update, context)
+    return wrapper
+
+
 # ---------- helpers ----------
 
 def _remove_job(name: str, context: "ContextTypes.DEFAULT_TYPE") -> bool:
@@ -97,17 +136,20 @@ async def _send_temps(context: "ContextTypes.DEFAULT_TYPE"):
 
 # ---------- commands ----------
 
+@require_auth
 async def cmd_start(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     commands = await context.bot.get_my_commands()
-    lines = [f"/{c.command:10} {c.description}" for c in commands]
+    lines = [f"/{c.command:12} {c.description}" for c in commands]
     await update.message.reply_text("\n".join(lines) or "No commands configured.")
 
 
+@require_auth
 async def cmd_temp(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     readings = context.bot_data["watcher"].read_now()
     await update.message.reply_text(_format_temps(readings))
 
 
+@require_auth
 async def cmd_set(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     if context.job_queue is None:
         await update.effective_message.reply_text(
@@ -134,6 +176,7 @@ async def cmd_set(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     await update.effective_message.reply_text(msg)
 
 
+@require_auth
 async def cmd_unset(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     removed = _remove_job(str(update.message.chat_id), context)
     context.bot_data["db"].deleteJob(str(update.message.chat_id))
@@ -145,6 +188,7 @@ async def cmd_unset(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
 _TREND_UNITS = {"m": 60, "h": 3600, "d": 86400}
 
 
+@require_auth
 async def cmd_trend(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     try:
         raw = context.args[0].lower()
@@ -170,6 +214,76 @@ async def cmd_trend(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     plot_path.unlink(missing_ok=True)
 
 
+# ---------- access management commands ----------
+
+async def cmd_join(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+    db = context.bot_data["db"]
+    user = update.effective_user
+    user_id = str(user.id)
+
+    if db.getUser(user_id):
+        await update.message.reply_text("You already have access.")
+        return
+
+    code = (context.args[0] if context.args else "").strip()
+    if not code:
+        await update.message.reply_text("Usage: /join <code>")
+        return
+
+    bootstrap = context.bot_data.get("bootstrap_code")
+    if bootstrap and code == bootstrap:
+        db.addUser(user_id, user.full_name, role="owner")
+        _clear_bootstrap_code()
+        context.bot_data["bootstrap_code"] = None
+        await update.message.reply_text(
+            f"Welcome, {user.first_name}! You are now the owner.\n"
+            "Use /invite to generate codes for others."
+        )
+        return
+
+    if db.consumeInviteCode(code):
+        db.addUser(user_id, user.full_name, role="user")
+        await update.message.reply_text(f"Welcome, {user.first_name}! You now have access.")
+    else:
+        await update.message.reply_text("Invalid or already used code.")
+
+
+@require_owner
+async def cmd_invite(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+    code = secrets.token_urlsafe(8)
+    context.bot_data["db"].addInviteCode(code, str(update.effective_user.id))
+    await update.message.reply_text(
+        f"Invite code: `{code}`\nShare this with one person — it can only be used once.",
+        parse_mode="Markdown",
+    )
+
+
+@require_owner
+async def cmd_listusers(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+    users = context.bot_data["db"].getAllUsers()
+    if not users:
+        await update.message.reply_text("No users registered.")
+        return
+    lines = [f"{u.name}  |  ID: {u.chatId}  |  [{u.role}]" for u in users]
+    await update.message.reply_text("\n".join(lines))
+
+
+@require_owner
+async def cmd_removeuser(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+    if not context.args:
+        await update.message.reply_text("Usage: /removeuser <user_id>")
+        return
+    target_id = context.args[0]
+    if target_id == str(update.effective_user.id):
+        await update.message.reply_text("You cannot remove yourself.")
+        return
+    _remove_job(target_id, context)
+    context.bot_data["db"].deleteJob(target_id)
+    context.bot_data["db"].removeUser(target_id)
+    await update.message.reply_text(f"User {target_id} removed.")
+
+
+@require_auth
 async def cmd_unknown(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     await update.message.reply_text("Unknown command. Use /start to list commands.")
 
@@ -180,11 +294,15 @@ async def error_handler(update: object, context: "ContextTypes.DEFAULT_TYPE"):
 
 async def post_init(application: "Application"):
     await application.bot.set_my_commands([
-        ("start",  "List all commands"),
-        ("temp",   "Read current temperatures"),
-        ("set",    "Start periodic updates: /set <seconds>"),
-        ("unset",  "Stop periodic updates"),
-        ("trend",  "Temperature trend chart: /trend 3h  /trend 2d  /trend 30m"),
+        ("start",       "List all commands"),
+        ("temp",        "Read current temperatures"),
+        ("set",         "Start periodic updates: /set <seconds>"),
+        ("unset",       "Stop periodic updates"),
+        ("trend",       "Temperature trend chart: /trend 3h  /trend 2d  /trend 30m"),
+        ("join",        "Join the bot with an invite code: /join <code>"),
+        ("invite",      "[owner] Generate a one-time invite code"),
+        ("listusers",   "[owner] List all registered users"),
+        ("removeuser",  "[owner] Remove a user: /removeuser <user_id>"),
     ])
     db = application.bot_data.get("db")
     if db and application.job_queue:
@@ -206,16 +324,10 @@ def do_configure():
     venv_python = install_dir / "venv" / "bin" / "python"
     req_file = install_dir / "requirement"
 
-    # Create venv if it does not exist yet.
     if not venv_python.exists():
         print("Creating virtual environment...", flush=True)
         subprocess.run([sys.executable, "-m", "venv", str(install_dir / "venv")], check=True)
 
-    # If we are not already running inside the venv, re-exec with the venv
-    # python so the rest of this function has all packages available.
-    # Check by directory membership — venv/bin/python is a symlink to the
-    # system python, so resolve() makes both paths equal even when we are NOT
-    # running from the venv. The sentinel env var prevents a re-exec loop.
     venv_dir = install_dir / "venv"
     if not Path(sys.executable).is_relative_to(venv_dir):
         if os.environ.get("_TKJ_VENV_EXEC") == "1":
@@ -223,10 +335,7 @@ def do_configure():
             sys.exit(1)
         os.environ["_TKJ_VENV_EXEC"] = "1"
         os.execv(str(venv_python), [str(venv_python)] + sys.argv)
-        # os.execv never returns
 
-    # --- from here we are guaranteed to be running with the venv python ---
-    # Install / update packages from the requirement file.
     print("Installing dependencies...", flush=True)
     subprocess.run(
         [str(venv_python), "-m", "pip", "install", "-r", str(req_file)],
@@ -242,9 +351,18 @@ def do_configure():
     if not asyncio.run(_validate_token_api(token)):
         sys.exit(1)
 
+    bootstrap_code = secrets.token_urlsafe(12)
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_FILE.write_text(f"TELEGRAM_BOT_TOKEN={token}\n")
+    CONFIG_FILE.write_text(f"TELEGRAM_BOT_TOKEN={token}\nBOOTSTRAP_CODE={bootstrap_code}\n")
     CONFIG_FILE.chmod(0o600)
+
+    print()
+    print("  ┌─ First-time setup ─────────────────────────────────────┐")
+    print(f"  │  Bootstrap code:  {bootstrap_code:<38}│")
+    print(f"  │  Send to the bot: /join {bootstrap_code:<35}│")
+    print("  │  The first user to send this becomes the owner.        │")
+    print("  └────────────────────────────────────────────────────────┘")
+    print()
 
     python_exec = str(venv_python)
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
@@ -265,7 +383,6 @@ def do_configure():
     _systemctl(f"enable {SERVICE_NAME}")
     _systemctl(f"start {SERVICE_NAME}")
 
-    # Allow the service to survive reboots without an active login session.
     os.system(f"loginctl enable-linger {os.environ.get('USER', '')}")
 
     print(f"Service {SERVICE_NAME} installed, enabled, and started (user-level).")
@@ -331,7 +448,6 @@ if __name__ == "__main__":
         do_purge()
         sys.exit(0)
 
-    # Normal startup: dependencies must be available.
     if not _DEPS_OK:
         print(
             "Error: dependencies are not installed.\n"
@@ -371,12 +487,17 @@ if __name__ == "__main__":
     )
     app.bot_data["watcher"] = watcher
     app.bot_data["db"] = db
+    app.bot_data["bootstrap_code"] = _load_bootstrap_code() or None
 
+    app.add_handler(CommandHandler("join", cmd_join))
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("temp", cmd_temp))
     app.add_handler(CommandHandler("set", cmd_set))
     app.add_handler(CommandHandler("unset", cmd_unset))
     app.add_handler(CommandHandler("trend", cmd_trend))
+    app.add_handler(CommandHandler("invite", cmd_invite))
+    app.add_handler(CommandHandler("listusers", cmd_listusers))
+    app.add_handler(CommandHandler("removeuser", cmd_removeuser))
     app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
     app.add_error_handler(error_handler)
 
