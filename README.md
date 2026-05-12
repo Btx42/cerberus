@@ -2,6 +2,8 @@
 
 Telegram bot that reads temperatures from DS18B20 1-wire sensors and reports them on demand or on a schedule.
 
+Access is invite-only: only users with a valid code can interact with the bot.
+
 ---
 
 ## 1. Get a Telegram Bot Token from BotFather
@@ -56,6 +58,7 @@ This will:
 - Create `venv/` in the project directory and install all dependencies
 - Prompt for your bot token and validate it against the Telegram API
 - Save the token to `~/.config/tkj_bot/tkj_bot.conf` (mode 600)
+- Generate a one-time **bootstrap code** and print it to the terminal
 - Create `~/.config/systemd/user/tkj_bot.service`
 - Enable and start the service automatically
 - Call `loginctl enable-linger` so the service survives reboot without a login session
@@ -69,7 +72,71 @@ journalctl -f --user-unit tkj_bot
 
 ---
 
-## 4. Manage the service
+## 4. First login — become the owner
+
+After `--configure`, the terminal prints a bootstrap code:
+
+```
+  ┌─ First-time setup ─────────────────────────────────────┐
+  │  Bootstrap code:  abc123xyz456def7                      │
+  │  Send to the bot: /join abc123xyz456def7                │
+  │  The first user to send this becomes the owner.         │
+  └────────────────────────────────────────────────────────┘
+```
+
+Open Telegram, send that `/join <code>` message to your bot, and you become the owner. The code is deleted from the config file immediately and cannot be reused.
+
+---
+
+## 5. Managing users
+
+Only the owner can add and remove users.
+
+### Adding a user
+
+Generate a single-use invite code:
+
+```
+/invite
+```
+
+The bot replies with a code valid for **24 hours**. Share it with the person you want to add — they send:
+
+```
+/join <code>
+```
+
+### Listing users
+
+```
+/listusers
+```
+
+Returns each user's display name, Telegram ID, and role. The Telegram ID is what you use for `/removeuser` and `/unban`.
+
+### Removing a user
+
+```
+/removeuser <user_id>
+```
+
+Cancels any active periodic update job for that user and removes them from the database.
+
+### Security — failed join attempts
+
+To prevent brute-forcing of invite codes:
+
+- After **3 failed** `/join` attempts the owner receives a warning with the user's name and Telegram ID.
+- After **5 failed** attempts the user is locked out for **1 hour**. The owner receives a notification with a ready-to-use unban command.
+- The owner can lift a ban early:
+
+```
+/unban <user_id>
+```
+
+---
+
+## 6. Manage the service
 
 ```bash
 systemctl --user status towa_bot
@@ -79,7 +146,7 @@ journalctl --user -u towa_bot -f
 
 ---
 
-## 5. Running manually (without systemd)
+## 7. Running manually (without systemd)
 
 ```bash
 systemctl --user stop towa_bot
@@ -96,7 +163,7 @@ systemctl --user restart towa_bot
 
 ---
 
-## 6. Uninstall
+## 8. Uninstall
 
 ```bash
 venv/bin/python bottest.py --purge
@@ -106,7 +173,9 @@ This stops and disables the service, removes the service file and config, and op
 
 ---
 
-## 7. Bot Commands
+## 9. Bot Commands
+
+### Available to all registered users
 
 | Command | Description |
 |---|---|
@@ -115,10 +184,20 @@ This stops and disables the service, removes the service file and config, and op
 | `/set <seconds>` | Start periodic temperature updates (e.g. `/set 60`) |
 | `/unset` | Stop periodic updates |
 | `/trend <period>` | Temperature trend chart (e.g. `/trend 3h`, `/trend 2d`, `/trend 30m`) |
+| `/join <code>` | Join the bot using an invite or bootstrap code |
+
+### Owner only
+
+| Command | Description |
+|---|---|
+| `/invite` | Generate a one-time invite code (valid 24 hours) |
+| `/listusers` | List all registered users with their IDs and roles |
+| `/removeuser <user_id>` | Remove a user and cancel their periodic jobs |
+| `/unban <user_id>` | Lift a failed-attempt lockout early |
 
 ---
 
-## 8. File Overview
+## 10. File Overview
 
 | File | Purpose |
 |---|---|
