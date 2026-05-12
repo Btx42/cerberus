@@ -24,6 +24,7 @@ try:
     )
     from labwatcher import LabWatcher
     from dbhandler import DbHandler
+    from camhandler import CamHandler
     _DEPS_OK = True
 except ImportError:
     _DEPS_OK = False
@@ -37,6 +38,8 @@ SERVICE_FILE = SERVICE_DIR / f"{SERVICE_NAME}.service"
 CONFIG_DIR = _HOME / ".config" / "tkj_bot"
 CONFIG_FILE = CONFIG_DIR / "tkj_bot.conf"
 POLL_INTERVAL_SECONDS = 30
+VIDEO_DEFAULT_SECONDS = 5
+VIDEO_MAX_SECONDS = 30
 JOIN_WARN_ATTEMPTS = 3
 JOIN_MAX_ATTEMPTS = 5
 JOIN_LOCKOUT_SECONDS = 3600
@@ -352,6 +355,57 @@ async def cmd_unban(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
         await update.message.reply_text(f"No active ban for user {target_id}.")
 
 
+# ---------- camera commands ----------
+
+@require_auth
+async def cmd_photo(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+    cam = context.bot_data["cam"]
+    if not cam.is_available():
+        await update.message.reply_text("Camera not available.")
+        return
+    path = Path(f"/tmp/tkj_photo_{update.message.chat_id}.jpg")
+    msg = await update.message.reply_text("Capturing...")
+    try:
+        async with context.bot_data["cam_lock"]:
+            await asyncio.to_thread(cam.capture_photo, str(path))
+        with path.open("rb") as f:
+            await update.message.reply_photo(f)
+    except Exception:
+        await update.message.reply_text("Photo capture failed.")
+    finally:
+        await msg.delete()
+        path.unlink(missing_ok=True)
+
+
+@require_auth
+async def cmd_video(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+    cam = context.bot_data["cam"]
+    if not cam.is_available():
+        await update.message.reply_text("Camera not available.")
+        return
+    try:
+        duration = float(context.args[0]) if context.args else VIDEO_DEFAULT_SECONDS
+        if not 1 <= duration <= VIDEO_MAX_SECONDS:
+            raise ValueError
+    except (ValueError, IndexError):
+        await update.message.reply_text(
+            f"Usage: /video [seconds]  (1–{VIDEO_MAX_SECONDS}, default {VIDEO_DEFAULT_SECONDS})"
+        )
+        return
+    path = Path(f"/tmp/tkj_video_{update.message.chat_id}.mp4")
+    msg = await update.message.reply_text(f"Recording {duration:.0f}s...")
+    try:
+        async with context.bot_data["cam_lock"]:
+            await asyncio.to_thread(cam.capture_video, str(path), duration)
+        with path.open("rb") as f:
+            await update.message.reply_video(f, duration=int(duration))
+    except Exception:
+        await update.message.reply_text("Video capture failed.")
+    finally:
+        await msg.delete()
+        path.unlink(missing_ok=True)
+
+
 @require_auth
 async def cmd_unknown(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     await update.message.reply_text("Unknown command. Use /start to list commands.")
@@ -373,6 +427,8 @@ async def post_init(application: "Application"):
         ("listusers",   "[owner] List all registered users"),
         ("removeuser",  "[owner] Remove a user: /removeuser <user_id>"),
         ("unban",       "[owner] Lift a join-attempt ban: /unban <user_id>"),
+        ("photo",       "Capture a still photo"),
+        ("video",       "Record a short video: /video [seconds]"),
     ])
     db = application.bot_data.get("db")
     if db and application.job_queue:
@@ -419,6 +475,19 @@ def do_configure():
         [str(venv_python), "-m", "pip", "install", "-r", str(req_file)],
         check=True,
     )
+
+    # Camera support is optional — picamera2 requires libcamera which is only
+    # available on Raspberry Pi OS. A failure here is non-fatal.
+    cam_req = install_dir / "requirement-camera"
+    if cam_req.exists():
+        print("Installing camera dependencies (optional)...", flush=True)
+        try:
+            subprocess.run(
+                [str(venv_python), "-m", "pip", "install", "-r", str(cam_req)],
+                check=True,
+            )
+        except subprocess.CalledProcessError:
+            print("  Camera dependencies could not be installed — camera support disabled.")
 
     token = input("Enter your Telegram Bot Token: ").strip()
     if not _valid_token_format(token):
@@ -568,6 +637,8 @@ if __name__ == "__main__":
     app.bot_data["watcher"] = watcher
     app.bot_data["db"] = db
     app.bot_data["bootstrap_code"] = _load_bootstrap_code() or None
+    app.bot_data["cam"] = CamHandler()
+    app.bot_data["cam_lock"] = asyncio.Lock()
 
     app.add_handler(CommandHandler("join", cmd_join))
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
@@ -579,6 +650,8 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("listusers", cmd_listusers))
     app.add_handler(CommandHandler("removeuser", cmd_removeuser))
     app.add_handler(CommandHandler("unban", cmd_unban))
+    app.add_handler(CommandHandler("photo", cmd_photo))
+    app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
     app.add_error_handler(error_handler)
 

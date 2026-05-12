@@ -136,7 +136,33 @@ To prevent brute-forcing of invite codes:
 
 ---
 
-## 6. Manage the service
+## 6. Camera support (optional)
+
+The bot supports the OV5647 (Raspberry Pi Camera Module v1) via `picamera2`.
+
+### System dependencies
+
+Install libcamera support and ffmpeg (required for video recording):
+
+```bash
+sudo apt install ffmpeg
+```
+
+`picamera2` itself is usually pre-installed on Raspberry Pi OS Bullseye and later.
+If not, `--configure` will attempt to install it from `requirement-camera` automatically.
+
+### Enabling the camera on Raspberry Pi
+
+Enable the camera interface in `raspi-config` → Interface Options → Camera, then reboot.
+
+### Behaviour when camera is absent
+
+If `picamera2` is not installed or no camera is detected at startup, `/photo` and
+`/video` reply with "Camera not available." All other bot functions are unaffected.
+
+---
+
+## 7. Manage the service
 
 ```bash
 systemctl --user status towa_bot
@@ -146,7 +172,7 @@ journalctl --user -u towa_bot -f
 
 ---
 
-## 7. Running manually (without systemd)
+## 8. Running manually (without systemd)
 
 ```bash
 systemctl --user stop towa_bot
@@ -163,7 +189,7 @@ systemctl --user restart towa_bot
 
 ---
 
-## 8. Uninstall
+## 9. Uninstall
 
 ```bash
 venv/bin/python bottest.py --purge
@@ -173,7 +199,7 @@ This stops and disables the service, removes the service file and config, and op
 
 ---
 
-## 9. Bot Commands
+## 10. Bot Commands
 
 ### Available to all registered users
 
@@ -184,9 +210,13 @@ This stops and disables the service, removes the service file and config, and op
 | `/set <seconds>` | Start periodic temperature updates (e.g. `/set 60`) |
 | `/unset` | Stop periodic updates |
 | `/trend <period>` | Temperature trend chart (e.g. `/trend 3h`, `/trend 2d`, `/trend 30m`) |
+| `/photo` | Capture a still photo |
+| `/video [seconds]` | Record a short video (default 5s, max 30s) |
+| `/join <code>` | Join the bot using an invite or bootstrap code |
 
 If a sensor is disconnected or fails to read, the bot reports `read error` for that sensor rather than showing stale data. If no sensors are detected at all, the bot reports `No sensors detected.`
-| `/join <code>` | Join the bot using an invite or bootstrap code |
+
+If the camera is not available, `/photo` and `/video` reply with "Camera not available."
 
 ### Owner only
 
@@ -199,11 +229,14 @@ If a sensor is disconnected or fails to read, the bot reports `read error` for t
 
 ---
 
-## 10. File Overview
+## 11. File Overview
 
 | File | Purpose |
 |---|---|
 | `bottest.py` | Bot entry point, command handlers, and install/purge logic |
 | `labwatcher.py` | Reads 1-wire sensors, stores to DB, generates trend plots |
+| `camhandler.py` | OV5647 camera capture (photo and video), graceful degradation |
 | `dbhandler.py` | SQLite persistence via SQLAlchemy |
+| `requirement` | Core pip dependencies |
+| `requirement-camera` | Optional camera pip dependencies (`picamera2`) |
 | `labtemperatures.db` | Auto-created SQLite database (gitignored) |
