@@ -40,6 +40,7 @@ class DbHandler:
             Column("code", String, primary_key=True),
             Column("created_by", String, nullable=False),
             Column("used", Integer, nullable=False, server_default="0"),
+            Column("expires_at", BigInteger, nullable=True),
         )
 
         self.meta.create_all(self.engine)
@@ -50,6 +51,10 @@ class DbHandler:
             cols = [r[1] for r in conn.execute(text("PRAGMA table_info(users)")).fetchall()]
             if "role" not in cols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'"))
+                conn.commit()
+            ic_cols = [r[1] for r in conn.execute(text("PRAGMA table_info(invite_codes)")).fetchall()]
+            if ic_cols and "expires_at" not in ic_cols:
+                conn.execute(text("ALTER TABLE invite_codes ADD COLUMN expires_at INTEGER"))
                 conn.commit()
 
     # ---------- temperature ----------
@@ -139,21 +144,32 @@ class DbHandler:
         user = self.getUser(chatId)
         return user is not None and user.role == "owner"
 
+    def getOwner(self):
+        with Session(self.engine) as session:
+            return session.execute(
+                select(self.users).where(self.users.c.role == "owner")
+            ).first()
+
     # ---------- invite codes ----------
 
-    def addInviteCode(self, code: str, created_by: str):
+    def addInviteCode(self, code: str, created_by: str, expires_at: int | None = None):
         with Session(self.engine) as session:
             session.execute(insert(self.invite_codes).values(
-                code=code, created_by=created_by, used=0
+                code=code, created_by=created_by, used=0, expires_at=expires_at
             ))
             session.commit()
 
     def consumeInviteCode(self, code: str) -> bool:
+        now = int(datetime.now().timestamp())
         with Session(self.engine) as session:
             row = session.execute(
                 select(self.invite_codes).where(
                     (self.invite_codes.c.code == code) &
-                    (self.invite_codes.c.used == 0)
+                    (self.invite_codes.c.used == 0) &
+                    (
+                        self.invite_codes.c.expires_at.is_(None) |
+                        (self.invite_codes.c.expires_at > now)
+                    )
                 )
             ).first()
             if row is None:

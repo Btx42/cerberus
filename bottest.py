@@ -8,10 +8,14 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 
+# Telegram and labwatcher are only available after the venv is set up.
+# Wrap the imports so the file can still load on a bare system python
+# (needed to run --configure from scratch).
 try:
     from telegram import Update
     from telegram.ext import (
@@ -33,6 +37,10 @@ SERVICE_FILE = SERVICE_DIR / f"{SERVICE_NAME}.service"
 CONFIG_DIR = _HOME / ".config" / "tkj_bot"
 CONFIG_FILE = CONFIG_DIR / "tkj_bot.conf"
 POLL_INTERVAL_SECONDS = 30
+JOIN_WARN_ATTEMPTS = 3
+JOIN_MAX_ATTEMPTS = 5
+JOIN_LOCKOUT_SECONDS = 3600
+INVITE_CODE_TTL_SECONDS = 86400
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -225,16 +233,54 @@ async def cmd_join(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
         await update.message.reply_text("You already have access.")
         return
 
+    failures = context.bot_data.setdefault("join_failures", {})
+    record = failures.get(user_id, {"count": 0, "lockout_until": 0.0})
+    now = time.time()
+    if now < record["lockout_until"]:
+        remaining = int(record["lockout_until"] - now)
+        await update.message.reply_text(f"Too many failed attempts. Try again in {remaining}s.")
+        return
+
     code = (context.args[0] if context.args else "").strip()
     if not code:
         await update.message.reply_text("Usage: /join <code>")
         return
+
+    def record_failure() -> str:
+        record["count"] += 1
+        if record["count"] >= JOIN_MAX_ATTEMPTS:
+            record["lockout_until"] = now + JOIN_LOCKOUT_SECONDS
+            record["count"] = 0
+            failures[user_id] = record
+            return "banned"
+        failures[user_id] = record
+        return "warn" if record["count"] >= JOIN_WARN_ATTEMPTS else "ok"
+
+    async def notify_owner(event: str):
+        owner = db.getOwner()
+        if not owner:
+            return
+        uname = f" (@{user.username})" if user.username else ""
+        if event == "warn":
+            msg = (
+                f"Warning: {user.full_name}{uname} (ID: {user_id}) "
+                f"has made {record['count']} failed join attempts."
+            )
+        else:
+            msg = (
+                f"Banned: {user.full_name}{uname} (ID: {user_id}) "
+                f"locked out for {JOIN_LOCKOUT_SECONDS // 60} minutes "
+                f"after {JOIN_MAX_ATTEMPTS} failed join attempts.\n"
+                f"Use /unban {user_id} to lift the ban early."
+            )
+        await context.bot.send_message(chat_id=owner.chatId, text=msg)
 
     bootstrap = context.bot_data.get("bootstrap_code")
     if bootstrap and code == bootstrap:
         db.addUser(user_id, user.full_name, role="owner")
         _clear_bootstrap_code()
         context.bot_data["bootstrap_code"] = None
+        failures.pop(user_id, None)
         await update.message.reply_text(
             f"Welcome, {user.first_name}! You are now the owner.\n"
             "Use /invite to generate codes for others."
@@ -243,17 +289,22 @@ async def cmd_join(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
 
     if db.consumeInviteCode(code):
         db.addUser(user_id, user.full_name, role="user")
+        failures.pop(user_id, None)
         await update.message.reply_text(f"Welcome, {user.first_name}! You now have access.")
     else:
+        event = record_failure()
+        if event in ("warn", "banned"):
+            await notify_owner(event)
         await update.message.reply_text("Invalid or already used code.")
 
 
 @require_owner
 async def cmd_invite(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     code = secrets.token_urlsafe(8)
-    context.bot_data["db"].addInviteCode(code, str(update.effective_user.id))
+    expires_at = int(time.time()) + INVITE_CODE_TTL_SECONDS
+    context.bot_data["db"].addInviteCode(code, str(update.effective_user.id), expires_at)
     await update.message.reply_text(
-        f"Invite code: `{code}`\nShare this with one person — it can only be used once.",
+        f"Invite code: `{code}`\nValid for 24 hours — one use only.",
         parse_mode="Markdown",
     )
 
@@ -283,6 +334,19 @@ async def cmd_removeuser(update: "Update", context: "ContextTypes.DEFAULT_TYPE")
     await update.message.reply_text(f"User {target_id} removed.")
 
 
+@require_owner
+async def cmd_unban(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
+    if not context.args:
+        await update.message.reply_text("Usage: /unban <user_id>")
+        return
+    target_id = context.args[0]
+    failures = context.bot_data.get("join_failures", {})
+    if failures.pop(target_id, None) is not None:
+        await update.message.reply_text(f"Ban lifted for user {target_id}.")
+    else:
+        await update.message.reply_text(f"No active ban for user {target_id}.")
+
+
 @require_auth
 async def cmd_unknown(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     await update.message.reply_text("Unknown command. Use /start to list commands.")
@@ -303,6 +367,7 @@ async def post_init(application: "Application"):
         ("invite",      "[owner] Generate a one-time invite code"),
         ("listusers",   "[owner] List all registered users"),
         ("removeuser",  "[owner] Remove a user: /removeuser <user_id>"),
+        ("unban",       "[owner] Lift a join-attempt ban: /unban <user_id>"),
     ])
     db = application.bot_data.get("db")
     if db and application.job_queue:
@@ -328,6 +393,11 @@ def do_configure():
         print("Creating virtual environment...", flush=True)
         subprocess.run([sys.executable, "-m", "venv", str(install_dir / "venv")], check=True)
 
+    # If we are not already running inside the venv, re-exec with the venv
+    # python so the rest of this function has all packages available.
+    # Check by directory membership — venv/bin/python is a symlink to the
+    # system python, so resolve() makes both paths equal even when we are NOT
+    # running from the venv. The sentinel env var prevents a re-exec loop.
     venv_dir = install_dir / "venv"
     if not Path(sys.executable).is_relative_to(venv_dir):
         if os.environ.get("_TKJ_VENV_EXEC") == "1":
@@ -335,7 +405,10 @@ def do_configure():
             sys.exit(1)
         os.environ["_TKJ_VENV_EXEC"] = "1"
         os.execv(str(venv_python), [str(venv_python)] + sys.argv)
+        # os.execv never returns
 
+    # --- from here we are guaranteed to be running with the venv python ---
+    # Install / update packages from the requirement file.
     print("Installing dependencies...", flush=True)
     subprocess.run(
         [str(venv_python), "-m", "pip", "install", "-r", str(req_file)],
@@ -383,6 +456,7 @@ def do_configure():
     _systemctl(f"enable {SERVICE_NAME}")
     _systemctl(f"start {SERVICE_NAME}")
 
+    # Allow the service to survive reboots without an active login session.
     os.system(f"loginctl enable-linger {os.environ.get('USER', '')}")
 
     print(f"Service {SERVICE_NAME} installed, enabled, and started (user-level).")
@@ -448,6 +522,7 @@ if __name__ == "__main__":
         do_purge()
         sys.exit(0)
 
+    # Normal startup: dependencies must be available.
     if not _DEPS_OK:
         print(
             "Error: dependencies are not installed.\n"
@@ -498,6 +573,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("invite", cmd_invite))
     app.add_handler(CommandHandler("listusers", cmd_listusers))
     app.add_handler(CommandHandler("removeuser", cmd_removeuser))
+    app.add_handler(CommandHandler("unban", cmd_unban))
     app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
     app.add_error_handler(error_handler)
 
