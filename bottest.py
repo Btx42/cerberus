@@ -40,6 +40,8 @@ CONFIG_FILE = CONFIG_DIR / "tkj_bot.conf"
 POLL_INTERVAL_SECONDS = 30
 VIDEO_DEFAULT_SECONDS = 5
 VIDEO_MAX_SECONDS = 30
+CAMERA_TIMEOUT_PHOTO = 30
+CAMERA_TIMEOUT_VIDEO_OVERHEAD = 20
 JOIN_WARN_ATTEMPTS = 3
 JOIN_MAX_ATTEMPTS = 5
 JOIN_LOCKOUT_SECONDS = 3600
@@ -367,9 +369,14 @@ async def cmd_photo(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     msg = await update.message.reply_text("Capturing...")
     try:
         async with context.bot_data["cam_lock"]:
-            await asyncio.to_thread(cam.capture_photo, str(path))
+            await asyncio.wait_for(
+                asyncio.to_thread(cam.capture_photo, str(path)),
+                timeout=CAMERA_TIMEOUT_PHOTO,
+            )
         with path.open("rb") as f:
             await update.message.reply_photo(f)
+    except asyncio.TimeoutError:
+        await update.message.reply_text("Photo capture timed out.")
     except Exception:
         await update.message.reply_text("Photo capture failed.")
     finally:
@@ -396,9 +403,14 @@ async def cmd_video(update: "Update", context: "ContextTypes.DEFAULT_TYPE"):
     msg = await update.message.reply_text(f"Recording {duration:.0f}s...")
     try:
         async with context.bot_data["cam_lock"]:
-            await asyncio.to_thread(cam.capture_video, str(path), duration)
+            await asyncio.wait_for(
+                asyncio.to_thread(cam.capture_video, str(path), duration),
+                timeout=duration + CAMERA_TIMEOUT_VIDEO_OVERHEAD,
+            )
         with path.open("rb") as f:
             await update.message.reply_video(f, duration=int(duration))
+    except asyncio.TimeoutError:
+        await update.message.reply_text("Video capture timed out.")
     except Exception:
         await update.message.reply_text("Video capture failed.")
     finally:
@@ -445,21 +457,43 @@ def _systemctl(args: str) -> int:
     return os.system(f"systemctl --user {args}")
 
 
+def _venv_has_system_site_packages(venv_dir: Path) -> bool:
+    cfg = venv_dir / "pyvenv.cfg"
+    if not cfg.exists():
+        return False
+    return "include-system-site-packages = true" in cfg.read_text().lower()
+
+
 def do_configure():
+    import shutil as _shutil
+
     install_dir = Path(__file__).parent.resolve()
-    venv_python = install_dir / "venv" / "bin" / "python"
+    venv_dir = install_dir / "venv"
+    venv_python = venv_dir / "bin" / "python"
     req_file = install_dir / "requirement"
+
+    # libcamera is only available as a system package (not on PyPI), so the
+    # venv must expose system site-packages to find it.
+    if venv_python.exists() and not _venv_has_system_site_packages(venv_dir):
+        print(
+            "Recreating virtual environment with --system-site-packages "
+            "(required for libcamera)...",
+            flush=True,
+        )
+        _shutil.rmtree(venv_dir)
 
     if not venv_python.exists():
         print("Creating virtual environment...", flush=True)
-        subprocess.run([sys.executable, "-m", "venv", str(install_dir / "venv")], check=True)
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+            check=True,
+        )
 
     # If we are not already running inside the venv, re-exec with the venv
     # python so the rest of this function has all packages available.
     # Check by directory membership — venv/bin/python is a symlink to the
     # system python, so resolve() makes both paths equal even when we are NOT
     # running from the venv. The sentinel env var prevents a re-exec loop.
-    venv_dir = install_dir / "venv"
     if not Path(sys.executable).is_relative_to(venv_dir):
         if os.environ.get("_TKJ_VENV_EXEC") == "1":
             print("Error: failed to restart with venv python.", file=sys.stderr)
@@ -476,18 +510,24 @@ def do_configure():
         check=True,
     )
 
-    # Camera support is optional — picamera2 requires libcamera which is only
-    # available on Raspberry Pi OS. A failure here is non-fatal.
+    # Camera support is optional — picamera2 requires libcamera which is a
+    # system-only package (not on PyPI). Check it is importable before
+    # attempting to pip-install picamera2.
     cam_req = install_dir / "requirement-camera"
     if cam_req.exists():
-        print("Installing camera dependencies (optional)...", flush=True)
-        try:
-            subprocess.run(
-                [str(venv_python), "-m", "pip", "install", "-r", str(cam_req)],
-                check=True,
+        print("Checking camera dependencies (optional)...", flush=True)
+        libcam_ok = subprocess.run(
+            [str(venv_python), "-c", "import libcamera"],
+            capture_output=True,
+        ).returncode == 0
+        if not libcam_ok:
+            print(
+                "  libcamera not found — install via apt, then re-run --configure:\n"
+                "    sudo apt install python3-libcamera python3-picamera2 ffmpeg\n"
+                "  Camera support disabled until then."
             )
-        except subprocess.CalledProcessError:
-            print("  Camera dependencies could not be installed — camera support disabled.")
+        else:
+            print("  Camera support enabled.")
 
     token = input("Enter your Telegram Bot Token: ").strip()
     if not _valid_token_format(token):

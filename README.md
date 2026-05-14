@@ -48,7 +48,12 @@ Python 3.11 or newer is required. No manual installation needed — `--configure
 
 ## 3. Install and configure
 
-Run once (no root needed) to create the venv, install packages, set the token, and install the user-level systemd service:
+First of all install development file for `libcap` which are required to install the picamera2 python module with pip.
+```bash
+sudo apt install libcap-dev
+```
+
+Then run the following command once (no root needed) to create the venv, install packages, set the token, and install the user-level systemd service:
 
 ```bash
 python3 bottest.py --configure
@@ -78,9 +83,9 @@ After `--configure`, the terminal prints a bootstrap code:
 
 ```
   ┌─ First-time setup ─────────────────────────────────────┐
-  │  Bootstrap code:  abc123xyz456def7                      │
-  │  Send to the bot: /join abc123xyz456def7                │
-  │  The first user to send this becomes the owner.         │
+  │  Bootstrap code:  abc123xyz456def7                     │
+  │  Send to the bot: /join abc123xyz456def7               │
+  │  The first user to send this becomes the owner.        │
   └────────────────────────────────────────────────────────┘
 ```
 
@@ -142,14 +147,13 @@ The bot supports the OV5647 (Raspberry Pi Camera Module v1) via `picamera2`.
 
 ### System dependencies
 
-Install libcamera support and ffmpeg (required for video recording):
+`libcamera` is not available on PyPI — it must be installed via apt **before** running `--configure`:
 
 ```bash
-sudo apt install ffmpeg
+sudo apt install python3-libcamera python3-picamera2 ffmpeg
 ```
 
-`picamera2` itself is usually pre-installed on Raspberry Pi OS Bullseye and later.
-If not, `--configure` will attempt to install it from `requirement-camera` automatically.
+`--configure` creates the venv with `--system-site-packages` so it can find `libcamera`, then installs `picamera2` from PyPI on top. If the apt packages are missing, `--configure` will print the above command and skip camera setup without failing.
 
 ### Enabling the camera on Raspberry Pi
 

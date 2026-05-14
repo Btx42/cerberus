@@ -1,1 +1,2 @@
-picamera2
+# picamera2 and libcamera must be installed via apt, not pip:
+#   sudo apt install python3-libcamera python3-picamera2 ffmpeg
